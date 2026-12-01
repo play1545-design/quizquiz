@@ -887,8 +887,11 @@ body {
 }
 .student-input-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: 1fr 2fr;
   gap: 14px;
+}
+.student-field-wide {
+  grid-column: 1 / -1;
 }
 .student-field {
   display: flex;

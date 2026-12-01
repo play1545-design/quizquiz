@@ -1542,18 +1542,28 @@
     on('btn-notebook-back', function () { showScreen('screen-result'); });
     on('btn-retry-wrong', startRetry);
 
-    // 10단계 신규: 선생님께 성적 제출 폼 이벤트
+    // 10단계 신규: 선생님께 성적 제출 폼 이벤트 (한글 IME 조합 중 Enter 제출 방지 포함)
     var submitForm = $('score-submit-form');
     if (submitForm) {
       submitForm.addEventListener('submit', onSubmitScoreForm);
     }
-    ['submit-grade', 'submit-class', 'submit-student'].forEach(function (fieldId) {
+    var isSubmitComposing = false;
+    ['submit-school', 'submit-grade', 'submit-student-name'].forEach(function (fieldId) {
       var field = $(fieldId);
       if (field) {
         field.addEventListener('input', function () {
           field.classList.remove('is-invalid');
           clearSubmitError();
         });
+        if (field.type === 'text') {
+          field.addEventListener('compositionstart', function () { isSubmitComposing = true; });
+          field.addEventListener('compositionend', function () { isSubmitComposing = false; });
+          field.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' && (e.isComposing || isSubmitComposing || e.keyCode === 229)) {
+              e.preventDefault();
+            }
+          });
+        }
       }
     });
   }
@@ -1564,6 +1574,30 @@
     if (!/^\d+$/.test(s)) { return null; }
     var n = parseInt(s, 10);
     return (isFinite(n) && Math.floor(n) === n) ? n : null;
+  }
+
+  function validateLearnerTextClient(raw, fieldLabel, maxLen) {
+    var s = (typeof raw === 'string') ? raw : '';
+    if (typeof s.normalize === 'function') {
+      s = s.normalize('NFC');
+    }
+    var trimmed = s.trim();
+    if (trimmed.length === 0) {
+      return { ok: false, error: fieldLabel + '을(를) 입력해 주세요.' };
+    }
+    if (trimmed.length > maxLen) {
+      return { ok: false, error: fieldLabel + '은(는) 최대 ' + maxLen + '자까지 입력할 수 있습니다.' };
+    }
+    if (/[\x00-\x1F\x7F]/.test(trimmed)) {
+      return { ok: false, error: fieldLabel + '에 사용할 수 없는 제어 문자가 포함되어 있습니다.' };
+    }
+    if (/[<>]/.test(trimmed)) {
+      return { ok: false, error: fieldLabel + '에 < 또는 > 기호는 입력할 수 없습니다.' };
+    }
+    if (/^[=+\-@]/.test(trimmed)) {
+      return { ok: false, error: fieldLabel + '은(는) =, +, -, @ 기호로 시작할 수 없습니다.' };
+    }
+    return { ok: true, value: trimmed };
   }
 
   function clearSubmitError() {
@@ -1586,7 +1620,7 @@
     }
   }
 
-  function buildSubmissionPayload(result, grade, classNo, studentNo) {
+  function buildSubmissionPayload(result, grade, schoolName, studentName) {
     if (!result) { return null; }
     var catResults = (result.typeStats || []).map(function (t) {
       return {
@@ -1599,8 +1633,8 @@
     return {
       submissionId: result.submissionId,
       grade: grade,
-      classNo: classNo,
-      studentNo: studentNo,
+      schoolName: schoolName,
+      studentName: studentName,
       mode: result.mode,
       scope: result.scope,
       totalQuestions: result.total,
@@ -1616,6 +1650,12 @@
     }
     if (typeof payload.submissionId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/.test(payload.submissionId)) {
       return '고유 제출 ID가 올바르지 않습니다. 학습을 다시 완료해 주세요.';
+    }
+    if (typeof payload.schoolName !== 'string' || payload.schoolName.trim().length < 1 || payload.schoolName.trim().length > 50) {
+      return '학교명은 1자 이상 50자 이하로 입력해 주세요.';
+    }
+    if (typeof payload.studentName !== 'string' || payload.studentName.trim().length < 1 || payload.studentName.trim().length > 30) {
+      return '학생 이름은 1자 이상 30자 이하로 입력해 주세요.';
     }
     if (payload.mode !== 'choice' && payload.mode !== 'writing') {
       return '허용되지 않은 학습 모드입니다.';
@@ -1691,7 +1731,7 @@
     if (lastRenderedSubmitId !== r.submissionId) {
       lastRenderedSubmitId = r.submissionId;
       clearSubmitError();
-      ['submit-grade', 'submit-class', 'submit-student'].forEach(function (id) {
+      ['submit-school', 'submit-grade', 'submit-student-name'].forEach(function (id) {
         var el = $(id);
         if (el) { el.classList.remove('is-invalid'); }
       });
@@ -1713,7 +1753,7 @@
 
   function onSubmitScoreForm(e) {
     clearSubmitError();
-    ['submit-grade', 'submit-class', 'submit-student'].forEach(function (id) {
+    ['submit-school', 'submit-grade', 'submit-student-name'].forEach(function (id) {
       var el = $(id);
       if (el) { el.classList.remove('is-invalid'); }
     });
@@ -1730,9 +1770,16 @@
       return;
     }
 
+    var schoolEl = $('submit-school');
     var gradeEl = $('submit-grade');
-    var classEl = $('submit-class');
-    var studentEl = $('submit-student');
+    var studentNameEl = $('submit-student-name');
+
+    var schoolCheck = validateLearnerTextClient(schoolEl ? schoolEl.value : '', '학교명', 50);
+    if (!schoolCheck.ok) {
+      e.preventDefault();
+      showSubmitError(schoolCheck.error, schoolEl);
+      return;
+    }
 
     var grade = parseStrictIntField(gradeEl ? gradeEl.value : '');
     if (grade === null || grade < 1 || grade > 3) {
@@ -1741,21 +1788,14 @@
       return;
     }
 
-    var classNo = parseStrictIntField(classEl ? classEl.value : '');
-    if (classNo === null || classNo < 1 || classNo > 99) {
+    var nameCheck = validateLearnerTextClient(studentNameEl ? studentNameEl.value : '', '학생 이름', 30);
+    if (!nameCheck.ok) {
       e.preventDefault();
-      showSubmitError('반은 1부터 99 사이의 정수로 입력해 주세요.', classEl);
+      showSubmitError(nameCheck.error, studentNameEl);
       return;
     }
 
-    var studentNo = parseStrictIntField(studentEl ? studentEl.value : '');
-    if (studentNo === null || studentNo < 1 || studentNo > 99) {
-      e.preventDefault();
-      showSubmitError('출석번호는 1부터 99 사이의 정수로 입력해 주세요.', studentEl);
-      return;
-    }
-
-    var payload = buildSubmissionPayload(r, grade, classNo, studentNo);
+    var payload = buildSubmissionPayload(r, grade, schoolCheck.value, nameCheck.value);
     var payloadErr = validateSubmissionPayloadClient(payload);
     if (payloadErr) {
       e.preventDefault();
