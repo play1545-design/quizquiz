@@ -3,3 +3,9 @@ scratch/
 
 # Step backups (kept locally)
 .backup_*
+
+# Local Vercel CLI metadata
+.vercel
+
+# Teacher-only Google Apps Script server code and setup docs (excluded from public repo & website)
+google-apps-script/

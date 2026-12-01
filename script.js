@@ -17,6 +17,11 @@
   var MSG_CONFIRM_HOME = '처음으로 돌아가면 현재 학습 기록이 초기화됩니다. 돌아가시겠습니까?';
   var MSG_NO_WRONG = '모든 문제를 맞혔어요! 복습할 오답이 없습니다.';
 
+  // 10단계 신규: Google Apps Script 성적 제출 웹 앱 URL
+  var SCORE_SUBMIT_URL = 'https://script.google.com/macros/s/AKfycbxAuAhILHAxkvlN0lQ3nx-QsXZRJxk4uMnGTJdisanBxQ8jlV1g01rdXSlMuvJnwlJv-g/exec';
+  var lastRenderedSubmitId = null;
+  var submitCooldownActive = false;
+
   // 연속 정답 격려 기준 (한 세션 내에서 기준 도달 시 최초 1회만 표시)
   var STREAK_MILESTONES = {
     2: '좋은 출발이에요!',
@@ -954,6 +959,11 @@
   }
 
   // ---------- 결과 화면 및 세션 완료 관리 ----------
+  function createSubmissionId() {
+    var rand = (Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)).replace(/[^a-z0-9]/g, '');
+    return 'sub_' + Date.now() + '_' + (rand + '00000000').slice(0, 8);
+  }
+
   function buildResult() {
     var total = session.questions.length;
     var correct = session.score;
@@ -969,6 +979,7 @@
 
     return {
       sessionId: session.sessionId,
+      submissionId: createSubmissionId(), // 10단계: 완료 세션별 고유 제출 ID (재시도 시 유지)
       mode: session.mode,
       scope: session.scope,
       label: session.modeLabel,
@@ -1083,6 +1094,9 @@
     // 8단계: 맞춤형 추천 및 유형별 상세 분석 렌더링
     renderAnalytics(r);
 
+    // 10단계: 선생님께 성적 제출 카드 갱신
+    renderScoreSubmitCard(r);
+
     var retry = $('btn-retry-wrong');
     if (retry) { retry.disabled = (r.wrongQuestions.length === 0); }
     var nb = $('btn-open-notebook');
@@ -1157,15 +1171,14 @@
           nameStrong.textContent = stat.category;
           titleGroup.appendChild(nameStrong);
 
+          var statusTone = 'danger';
+          if (stat.accuracy === 1) { statusTone = 'perfect'; }
+          else if (stat.accuracy >= 0.8) { statusTone = 'good'; }
+          else if (stat.accuracy >= 0.6) { statusTone = 'warning'; }
+
           var statusBadge = document.createElement('span');
-          statusBadge.className = 'type-stat-status-badge ' + stat.status;
-          var statusLabels = {
-            perfect: '완벽',
-            good: '우수',
-            warning: '보완 필요',
-            danger: '집중 필요'
-          };
-          statusBadge.textContent = statusLabels[stat.status] || '진행';
+          statusBadge.className = 'type-stat-status-badge ' + statusTone;
+          statusBadge.textContent = stat.status || '진행';
           titleGroup.appendChild(statusBadge);
 
           if (stat.isSmallSample) {
@@ -1179,14 +1192,14 @@
 
           var numSpan = document.createElement('span');
           numSpan.className = 'type-stat-numbers';
-          numSpan.textContent = '정답 ' + stat.correct + ' / 전체 ' + stat.total + ' · 정답률 ' + stat.accuracyPercent + '%';
+          numSpan.textContent = '정답 ' + stat.correct + ' / 전체 ' + stat.total + ' · 정답률 ' + (stat.displayAccuracy || (stat.accuracyPercent.toFixed(1) + '%'));
           head.appendChild(numSpan);
 
           var barBg = document.createElement('div');
           barBg.className = 'type-bar-bg';
           var barFill = document.createElement('div');
-          barFill.className = 'type-bar-fill ' + stat.status;
-          barFill.style.width = stat.accuracyPercent + '%';
+          barFill.className = 'type-bar-fill ' + statusTone;
+          barFill.style.width = stat.accuracyPercent.toFixed(1) + '%';
           barBg.appendChild(barFill);
 
           li.appendChild(head);
@@ -1216,7 +1229,7 @@
 
     var rate = document.createElement('span');
     rate.className = 'recommend-rate-badge';
-    rate.textContent = '정답률 ' + rec.accuracyPercent + '% (' + rec.incorrect + '오답)';
+    rate.textContent = '정답률 ' + (rec.displayAccuracy || ((rec.accuracy * 100).toFixed(1) + '%')) + ' (' + rec.incorrect + '오답)';
 
     head.appendChild(title);
     head.appendChild(rate);
@@ -1528,6 +1541,274 @@
     on('btn-open-notebook', function () { renderNotebook(); showScreen('screen-notebook'); });
     on('btn-notebook-back', function () { showScreen('screen-result'); });
     on('btn-retry-wrong', startRetry);
+
+    // 10단계 신규: 선생님께 성적 제출 폼 이벤트
+    var submitForm = $('score-submit-form');
+    if (submitForm) {
+      submitForm.addEventListener('submit', onSubmitScoreForm);
+    }
+    ['submit-grade', 'submit-class', 'submit-student'].forEach(function (fieldId) {
+      var field = $(fieldId);
+      if (field) {
+        field.addEventListener('input', function () {
+          field.classList.remove('is-invalid');
+          clearSubmitError();
+        });
+      }
+    });
+  }
+
+  // ---------- 10단계 신규: 교사용 구글 스프레드시트 성적 제출 기능 ----------
+  function parseStrictIntField(raw) {
+    var s = (typeof raw === 'string') ? raw.trim() : '';
+    if (!/^\d+$/.test(s)) { return null; }
+    var n = parseInt(s, 10);
+    return (isFinite(n) && Math.floor(n) === n) ? n : null;
+  }
+
+  function clearSubmitError() {
+    var errEl = $('submit-error-msg');
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.hidden = true;
+    }
+  }
+
+  function showSubmitError(msg, focusEl) {
+    var errEl = $('submit-error-msg');
+    if (errEl) {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    }
+    if (focusEl) {
+      focusEl.classList.add('is-invalid');
+      try { focusEl.focus(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function buildSubmissionPayload(result, grade, classNo, studentNo) {
+    if (!result) { return null; }
+    var catResults = (result.typeStats || []).map(function (t) {
+      return {
+        category: t.name,
+        total: t.total,
+        correct: t.correct
+      };
+    });
+
+    return {
+      submissionId: result.submissionId,
+      grade: grade,
+      classNo: classNo,
+      studentNo: studentNo,
+      mode: result.mode,
+      scope: result.scope,
+      totalQuestions: result.total,
+      correctCount: result.correct,
+      bestStreak: result.bestStreak || 0,
+      categoryResults: catResults
+    };
+  }
+
+  function validateSubmissionPayloadClient(payload) {
+    if (!payload || typeof payload !== 'object') {
+      return '전송할 학습 결과 데이터가 없습니다.';
+    }
+    if (typeof payload.submissionId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{7,99}$/.test(payload.submissionId)) {
+      return '고유 제출 ID가 올바르지 않습니다. 학습을 다시 완료해 주세요.';
+    }
+    if (payload.mode !== 'choice' && payload.mode !== 'writing') {
+      return '허용되지 않은 학습 모드입니다.';
+    }
+    if (['all', 'category', 'retry', 'recommended'].indexOf(payload.scope) === -1) {
+      return '허용되지 않은 학습 범위입니다.';
+    }
+    var maxQ = (payload.mode === 'writing') ? 18 : 36;
+    if (typeof payload.totalQuestions !== 'number' || payload.totalQuestions < 1 || payload.totalQuestions > maxQ) {
+      return '출제 문항 수가 유효하지 않습니다.';
+    }
+    if (payload.scope === 'all' && payload.totalQuestions !== maxQ) {
+      return '전체 학습 문항 수가 기준과 일치하지 않습니다.';
+    }
+    if (typeof payload.correctCount !== 'number' || payload.correctCount < 0 || payload.correctCount > payload.totalQuestions) {
+      return '정답 수가 유효하지 않습니다.';
+    }
+    if (typeof payload.bestStreak !== 'number' || payload.bestStreak < 0 || payload.bestStreak > payload.correctCount) {
+      return '최고 연속 정답 수가 유효하지 않습니다.';
+    }
+    if (!Array.isArray(payload.categoryResults) || payload.categoryResults.length === 0) {
+      return '유형별 성취도 데이터가 없습니다.';
+    }
+    if (payload.scope === 'category' && payload.categoryResults.length !== 1) {
+      return '유형별 학습은 하나의 유형만 포함해야 합니다.';
+    }
+    var sumT = 0;
+    var sumC = 0;
+    for (var i = 0; i < payload.categoryResults.length; i++) {
+      var item = payload.categoryResults[i];
+      if (!item || typeof item.category !== 'string' || item.total < 1 || item.correct < 0 || item.correct > item.total) {
+        return '유형별 성취도 항목이 올바르지 않습니다.';
+      }
+      sumT += item.total;
+      sumC += item.correct;
+    }
+    if (sumT !== payload.totalQuestions || sumC !== payload.correctCount) {
+      return '유형별 성취도 합계가 전체 결과와 일치하지 않습니다.';
+    }
+    return null;
+  }
+
+  function renderScoreSubmitCard(r) {
+    if (!r) { return; }
+
+    var form = $('score-submit-form');
+    if (form) {
+      form.setAttribute('action', SCORE_SUBMIT_URL);
+      form.setAttribute('method', 'POST');
+      form.setAttribute('target', '_blank');
+    }
+
+    var modeLabel = (r.mode === 'writing') ? '직접 입력형' : '선택형';
+    var scopeLabel = (r.scope === 'all') ? '전체 학습' :
+      (r.scope === 'category') ? '유형별 학습' :
+      (r.scope === 'retry') ? '오답 복습' :
+      (r.scope === 'recommended') ? '추천 유형 학습' : (r.label || '맞춤 학습');
+
+    setText('submit-id-badge', '제출 ID: ' + r.submissionId);
+    setText('submit-preview-meta', modeLabel + ' · ' + scopeLabel + ' (' + r.total + '문항)');
+    setText(
+      'submit-preview-score',
+      r.score + '점 · 정답률 ' + r.rate.toFixed(1) + '% (정답 ' + r.correct + ' / 오답 ' + r.wrong + ' · 최고 연속 ' + (r.bestStreak || 0) + ')'
+    );
+
+    var weakText = '없음 (모두 정답)';
+    if (r.analysisResult && Array.isArray(r.analysisResult.recommendations) && r.analysisResult.recommendations.length > 0) {
+      weakText = r.analysisResult.recommendations.map(function (rec) { return rec.category; }).join(', ');
+    }
+    setText('submit-preview-weak', weakText);
+
+    // 새로운 완료 세션으로 전환된 경우에만 이전 오류/상태 안내 초기화 (동일 세션 복귀 시 유지)
+    if (lastRenderedSubmitId !== r.submissionId) {
+      lastRenderedSubmitId = r.submissionId;
+      clearSubmitError();
+      ['submit-grade', 'submit-class', 'submit-student'].forEach(function (id) {
+        var el = $(id);
+        if (el) { el.classList.remove('is-invalid'); }
+      });
+      var statusBox = $('submit-status-msg');
+      if (statusBox) {
+        statusBox.textContent = '';
+        statusBox.hidden = true;
+      }
+      var payloadInput = $('score-submit-payload');
+      if (payloadInput) { payloadInput.value = ''; }
+      var btn = $('btn-submit-score');
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '선생님께 성적 제출하기';
+      }
+      submitCooldownActive = false;
+    }
+  }
+
+  function onSubmitScoreForm(e) {
+    clearSubmitError();
+    ['submit-grade', 'submit-class', 'submit-student'].forEach(function (id) {
+      var el = $(id);
+      if (el) { el.classList.remove('is-invalid'); }
+    });
+
+    if (submitCooldownActive) {
+      e.preventDefault();
+      return;
+    }
+
+    var r = lastCompletedResult;
+    if (!r) {
+      e.preventDefault();
+      showSubmitError('완료된 학습 결과가 없습니다. 퀴즈를 먼저 완료해 주세요.', null);
+      return;
+    }
+
+    var gradeEl = $('submit-grade');
+    var classEl = $('submit-class');
+    var studentEl = $('submit-student');
+
+    var grade = parseStrictIntField(gradeEl ? gradeEl.value : '');
+    if (grade === null || grade < 1 || grade > 3) {
+      e.preventDefault();
+      showSubmitError('학년은 1부터 3 사이의 정수로 입력해 주세요.', gradeEl);
+      return;
+    }
+
+    var classNo = parseStrictIntField(classEl ? classEl.value : '');
+    if (classNo === null || classNo < 1 || classNo > 99) {
+      e.preventDefault();
+      showSubmitError('반은 1부터 99 사이의 정수로 입력해 주세요.', classEl);
+      return;
+    }
+
+    var studentNo = parseStrictIntField(studentEl ? studentEl.value : '');
+    if (studentNo === null || studentNo < 1 || studentNo > 99) {
+      e.preventDefault();
+      showSubmitError('출석번호는 1부터 99 사이의 정수로 입력해 주세요.', studentEl);
+      return;
+    }
+
+    var payload = buildSubmissionPayload(r, grade, classNo, studentNo);
+    var payloadErr = validateSubmissionPayloadClient(payload);
+    if (payloadErr) {
+      e.preventDefault();
+      showSubmitError(payloadErr, null);
+      return;
+    }
+
+    var payloadJson = JSON.stringify(payload);
+    if (payloadJson.length > 10000) {
+      e.preventDefault();
+      showSubmitError('전송 데이터 크기가 허용 한도를 초과했습니다.', null);
+      return;
+    }
+
+    var form = $('score-submit-form');
+    var payloadInput = $('score-submit-payload');
+    if (!form || !payloadInput) {
+      e.preventDefault();
+      showSubmitError('성적 제출 양식을 찾을 수 없습니다.', null);
+      return;
+    }
+
+    form.setAttribute('action', SCORE_SUBMIT_URL);
+    form.setAttribute('method', 'POST');
+    form.setAttribute('target', '_blank');
+    payloadInput.value = payloadJson;
+
+    // 실제 서버 응답을 메인 탭에서 확인할 수 없으므로 절대 '제출 완료'를 단정하지 않음
+    var statusBox = $('submit-status-msg');
+    if (statusBox) {
+      statusBox.textContent =
+        '새 탭으로 성적 제출 요청을 보냈습니다. 새로 열린 탭에서 실제 저장 완료 안내 문구를 반드시 확인해 주세요. ' +
+        '저장에 실패했거나 새 탭이 열리지 않았다면 팝업 차단을 해제한 뒤 다시 제출할 수 있으며, ' +
+        '같은 제출 ID(' + r.submissionId + ')로 재전송되므로 이미 저장된 기록은 중복 저장되지 않습니다.';
+      statusBox.hidden = false;
+    }
+
+    // 실수로 버튼이 연타되는 것만 짧게 방지하고, 실패 시 동일 ID로 즉시 재제출 가능하도록 복원
+    submitCooldownActive = true;
+    var btn = $('btn-submit-score');
+    setTimeout(function () {
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '새 탭에서 결과 확인 중...';
+      }
+      setTimeout(function () {
+        submitCooldownActive = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '선생님께 성적 다시 제출하기';
+        }
+      }, 1500);
+    }, 0);
   }
 
   function init() {
@@ -1543,7 +1824,9 @@
     getSession: function () { return session; },
     getLastResult: function () { return lastCompletedResult; },
     getConceptIndex: function () { return currentConceptIndex; },
-    setComposing: function (val) { isComposing = val; }
+    setComposing: function (val) { isComposing = val; },
+    getSubmitUrl: function () { return SCORE_SUBMIT_URL; },
+    buildSubmissionPayload: buildSubmissionPayload
   };
 
   if (document.readyState === 'loading') {
